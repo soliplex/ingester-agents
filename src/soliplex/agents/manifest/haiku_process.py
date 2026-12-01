@@ -30,6 +30,21 @@ The output goes in the message text, not in span attributes: Logfire's
 scrubber replaces an attribute value that contains a word such as ``auth``
 or ``session`` wholesale, which error output routinely does, but it leaves a
 log record's formatted message intact.
+
+**Nothing outlives its run.** The child leads its own process group, and on
+every way out of :func:`run_haiku` -- a timeout, the awaiting task being
+cancelled, any exception -- the whole group is sent ``SIGKILL`` and the child
+reaped. A child left running would hold its LanceDB database open with
+nobody draining its pipes, until it blocked writing to them.
+
+A child still alive :data:`REAP_TIMEOUT` seconds after ``SIGKILL`` is stuck in
+an uninterruptible kernel wait (a stalled NFS mount, a hung device), which
+nothing in-process can end -- and neither can exiting, so it is *abandoned*:
+alerted on, tracked, and reaped by a background task if it ever exits. While
+it lives, :func:`run_haiku` refuses (:class:`ChildRefused`) to start another
+child for the same source, and past ``HAIKU_ABANDONED_LIMIT`` refuses every
+child, so a long outage cannot pile up stuck processes until the container's
+pids limit is reached.
 """
 
 import asyncio
@@ -46,8 +61,10 @@ from opentelemetry import propagate
 from opentelemetry.trace import Status
 from opentelemetry.trace import StatusCode
 
+from soliplex.agents import alerts
 from soliplex.agents import telemetry
 from soliplex.agents import traced_run
+from soliplex.agents import watchdog
 from soliplex.agents.config import settings
 
 logger = logging.getLogger(__name__)
@@ -58,6 +75,131 @@ OUTPUT_LIMIT = 1024 * 1024
 # Lines of stderr quoted in a failure's log message.
 TAIL_LINES = 40
 _READ_SIZE = 64 * 1024
+# Seconds a killed child may take to die -- freeing a large process's memory
+# takes a few -- before it is abandoned (see the module docstring).
+REAP_TIMEOUT = 30.0
+
+
+class ChildRefused(RuntimeError):
+    """A haiku subprocess was not started, because an earlier one is stuck."""
+
+
+@dataclass(frozen=True)
+class AbandonedChild:
+    """A child that survived ``SIGKILL``; see the module docstring."""
+
+    pid: int
+    operation: str
+    source: str
+
+
+_abandoned: dict[int, AbandonedChild] = {}
+# Strong references to the tasks reaping abandoned children.
+_reapers: set[asyncio.Task] = set()
+# Refusals already alerted on, so a cron re-running the source every few
+# minutes alerts once: sources, and whether the global limit was.
+_refused_sources: set[str] = set()
+_limit_refused = False
+
+
+def abandoned_children() -> list[AbandonedChild]:
+    """The abandoned children still alive (a snapshot, for diagnostics)."""
+    return list(_abandoned.values())
+
+
+def _kill_group(proc) -> None:
+    """``SIGKILL`` *proc*'s process group, or just *proc* where there are none."""
+    killpg = getattr(os, "killpg", None)
+    try:
+        if killpg is None:
+            proc.kill()
+        else:
+            killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+    except ProcessLookupError:
+        # Already gone, and its group with it.
+        pass
+
+
+def _release(task: asyncio.Task, pid: int) -> None:
+    """Done-callback of a reaper task: the abandoned child *pid* has exited."""
+    global _limit_refused
+    _reapers.discard(task)
+    if task.cancelled():
+        # The loop is shutting down; the child's fate is unknown.
+        return
+    child = _abandoned.pop(pid, None)
+    if child is None:
+        return
+    alerts.service_alert(
+        alerts.ServiceAlert.RECOVERED,
+        f"Abandoned haiku {child.operation} for source '{child.source}' (pid {pid}) has exited",
+        level=logging.WARNING,
+        recovered=str(alerts.ServiceAlert.CHILD_ABANDONED),
+        child_pid=pid,
+        haiku_source=child.source,
+    )
+    if not any(other.source == child.source for other in _abandoned.values()):
+        _refused_sources.discard(child.source)
+    if len(_abandoned) < settings.haiku_abandoned_limit:
+        _limit_refused = False
+
+
+def _abandon(proc, operation: str, source: str) -> None:
+    pid = proc.pid
+    _abandoned[pid] = AbandonedChild(pid, operation, source)
+    wchan = watchdog.process_wchan(pid)
+    alerts.service_alert(
+        alerts.ServiceAlert.CHILD_ABANDONED,
+        f"haiku {operation} for source '{source}' (pid {pid}) is still alive {REAP_TIMEOUT:.0f}s after SIGKILL "
+        f"(wchan={wchan}): stuck in the kernel, usually on storage, where nothing in-process can end it. "
+        "Abandoned; its source runs no new haiku subprocess until it exits",
+        child_pid=pid,
+        haiku_operation=operation,
+        haiku_source=source,
+        wchan=wchan,
+    )
+    reaper = asyncio.create_task(proc.wait(), name=f"reap-haiku-{pid}")
+    _reapers.add(reaper)
+    reaper.add_done_callback(lambda task: _release(task, pid))
+
+
+async def _reap(proc, operation: str, source: str) -> None:
+    """Wait for a killed *proc* to exit, abandoning it after :data:`REAP_TIMEOUT`."""
+    try:
+        await asyncio.wait_for(proc.wait(), REAP_TIMEOUT)
+    except TimeoutError:
+        _abandon(proc, operation, source)
+    except BaseException:
+        # Cancelled again while reaping: don't wait, but don't lose track.
+        _abandon(proc, operation, source)
+        raise
+
+
+def _check_refusal(operation: str, source: str) -> None:
+    """Raise :class:`ChildRefused` while an abandoned child blocks this run."""
+    global _limit_refused
+    limit = settings.haiku_abandoned_limit
+    if len(_abandoned) >= limit:
+        reason = f"{len(_abandoned)} haiku subprocesses are stuck (HAIKU_ABANDONED_LIMIT={limit})"
+        alert = not _limit_refused
+        _limit_refused = True
+    else:
+        stuck = next((child for child in _abandoned.values() if child.source == source), None)
+        if stuck is None:
+            return
+        reason = f"pid {stuck.pid}, an earlier haiku {stuck.operation} for it, is stuck"
+        alert = source not in _refused_sources
+        _refused_sources.add(source)
+    message = f"haiku {operation} for source '{source}' refused: {reason}"
+    if alert:
+        alerts.service_alert(
+            alerts.ServiceAlert.CHILD_REFUSED,
+            f"{message}; further refusals are not alerted until it clears",
+            level=logging.ERROR,
+            haiku_operation=operation,
+            haiku_source=source,
+        )
+    raise ChildRefused(message)
 
 
 class _TailBuffer:
@@ -271,6 +413,14 @@ async def run_haiku(
     Failing to start the process at all does raise, and is recorded on the
     span as it leaves.
 
+    However the call ends -- normally, timed out, cancelled, or raising -- the
+    child's whole process group has been killed and the child reaped or
+    abandoned by the time it returns (see the module docstring).
+
+    Raises:
+        ChildRefused: an abandoned child of the same *source*, or too many
+            abandoned children, block this run; nothing was started.
+
     Args:
         argv: The command to run.
         operation: What the run is -- ``"load"`` or a maintenance verb.
@@ -297,6 +447,7 @@ async def run_haiku(
     span_attributes["logfire.msg"] = f"haiku {operation} {source}"
     # Looked up on the module at call time, so tests can route it elsewhere.
     with telemetry.tracer.start_as_current_span(f"haiku {operation}", attributes=span_attributes) as span:
+        _check_refusal(operation, source)
         logger.info("Starting haiku %s for source '%s': %s", operation, source, cli)
         proc = await asyncio.create_subprocess_exec(
             *exec_argv,
@@ -304,6 +455,8 @@ async def run_haiku(
             env=_with_trace_context(env),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # Its own process group, so the kill below reaches anything it starts.
+            start_new_session=True,
         )
         flush_seconds = settings.haiku_output_flush_seconds
         out, err = (
@@ -318,14 +471,28 @@ async def run_haiku(
             for name in ("stdout", "stderr")
         )
         timed_out = False
+        finished = False
         try:
-            async with asyncio.timeout(timeout):
-                await asyncio.gather(_drain(proc.stdout, out, flush_seconds), _drain(proc.stderr, err, flush_seconds))
-                await proc.wait()
-        except TimeoutError:
-            timed_out = True
-            proc.kill()
-            await proc.wait()
+            try:
+                async with asyncio.timeout(timeout):
+                    await asyncio.gather(_drain(proc.stdout, out, flush_seconds), _drain(proc.stderr, err, flush_seconds))
+                    await proc.wait()
+                finished = True
+            except TimeoutError:
+                timed_out = True
+            except asyncio.CancelledError:
+                # A BaseException, so the span would otherwise end looking fine.
+                logger.warning("haiku %s for source '%s' cancelled; killing it", operation, source)
+                span.set_attribute("haiku.cancelled", True)
+                span.set_status(Status(StatusCode.ERROR, "cancelled"))
+                raise
+        finally:
+            # Every way out short of a clean finish: the timeout, cancellation,
+            # or anything raised while draining. The group, not just the child:
+            # a grandchild holding the pipes would keep them open.
+            if not finished:
+                _kill_group(proc)
+                await _reap(proc, operation, source)
         # Also after a timeout: what was read before the cancellation is logged
         # rather than lost.
         out.flush(final=True)

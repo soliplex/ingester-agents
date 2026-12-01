@@ -11,6 +11,13 @@ A manifest already queued or running is coalesced rather than queued a
 second time: the pending run will pick up the same work from disk anyway.
 That also bounds the queue at the number of manifests on disk, so a cron
 faster than its own runs cannot grow a backlog.
+
+Coalescing also means a run that never finishes silently absorbs every later
+run of its manifest, and holds up every other manifest. The worker therefore
+reports each run to :data:`soliplex.agents.watchdog.progress`, which alerts
+on one running past ``WATCHDOG_RUN_ALERT_SECONDS``, and a
+:class:`~soliplex.agents.watchdog.WorkerSupervisor` restarts the worker if it
+ever ends while the server runs.
 """
 
 import asyncio
@@ -22,6 +29,7 @@ from opentelemetry import trace
 
 from soliplex.agents import alerts
 from soliplex.agents import telemetry
+from soliplex.agents import watchdog
 from soliplex.agents.config import settings
 from soliplex.agents.manifest.callables import describe_error
 
@@ -29,11 +37,16 @@ from .haiku_queue import enqueue_load
 
 logger = logging.getLogger(__name__)
 
+WORKER_NAME = "manifest_run_worker"
+
 _queue: asyncio.Queue | None = None
 _worker_task: asyncio.Task | None = None
 # Ids queued but not yet finished, including the one currently running, so a
 # manifest is never represented in the queue twice.
 _pending: set[str] = set()
+# The id the worker has taken off the queue and not yet finished with, so a
+# restart after the worker died mid-item can finish the bookkeeping for it.
+_running: str | None = None
 
 
 class EnqueueResult(enum.StrEnum):
@@ -163,11 +176,22 @@ async def run_manifest_now(manifest_id: str, path: str) -> None:
         await enqueue_load(loaded, run_result=result)
 
 
+def _queued_behind(manifest_id: str) -> str:
+    """For the long-run alert: what is waiting behind *manifest_id*."""
+    waiting = sorted(set(_pending) - {manifest_id})
+    return f"queued behind it: {', '.join(waiting)}" if waiting else "nothing queued behind it"
+
+
 async def _worker() -> None:
     """Drain the queue, running one manifest at a time."""
+    global _running
     assert _queue is not None
     while True:
         manifest_id, path, enqueued_at = await _queue.get()
+        _running = manifest_id
+        watchdog.progress.job_started(
+            WORKER_NAME, f"Manifest '{manifest_id}' run", detail=lambda mid=manifest_id: _queued_behind(mid)
+        )
         try:
             attributes = {telemetry.MANIFEST_PATH: path, telemetry.QUEUE_WAIT: time.monotonic() - enqueued_at}
             with telemetry.manifest_span(manifest_id, attributes) as span:
@@ -179,20 +203,45 @@ async def _worker() -> None:
                     logger.exception("Error running manifest '%s'", manifest_id)
                     telemetry.fail(span, f"manifest run failed: {type(e).__name__}", e)
         finally:
+            watchdog.progress.job_finished(WORKER_NAME)
             # Clear the id before task_done so a manifest that is due again
             # can be re-queued as soon as this run is off the queue.
             _pending.discard(manifest_id)
             _queue.task_done()
+            _running = None
+
+
+def _spawn() -> None:
+    global _worker_task
+    _worker_task = asyncio.create_task(_worker(), name=WORKER_NAME)
+    _supervisor.watch(_worker_task)
+
+
+def _restart() -> None:
+    """Replace a worker that ended while the server runs (see the supervisor)."""
+    global _running
+    if _running is not None and _queue is not None:
+        # It died before its own cleanup: release the id so the manifest can
+        # be queued again, and account for the item it took.
+        _pending.discard(_running)
+        _queue.task_done()
+        _running = None
+    _spawn()
+
+
+_supervisor = watchdog.WorkerSupervisor(WORKER_NAME, _restart)
 
 
 def start_worker() -> None:
     """Create the queue and start the single manifest-run worker task."""
-    global _queue, _worker_task
+    global _queue, _running
     if _worker_task is not None:
         return
     _queue = asyncio.Queue()
     _pending.clear()
-    _worker_task = asyncio.create_task(_worker(), name="manifest_run_worker")
+    _running = None
+    _supervisor.reset()
+    _spawn()
     logger.info("Started manifest run worker")
 
 
@@ -205,9 +254,10 @@ async def stop_worker() -> None:
     awaited after cancellation, so the run is torn down deterministically
     instead of being orphaned.
     """
-    global _queue, _worker_task
+    global _queue, _worker_task, _running
     if _worker_task is None:
         return
+    _supervisor.stop()
     _worker_task.cancel()
     try:
         await _worker_task
@@ -216,4 +266,5 @@ async def stop_worker() -> None:
     _worker_task = None
     _queue = None
     _pending.clear()
+    _running = None
     logger.info("Stopped manifest run worker")

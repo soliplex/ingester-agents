@@ -41,6 +41,8 @@ src/soliplex/agents/
 ├── haiku_metadata.py   # haiku-rag metadata providers (sidecar, PDF, combined), run inside haiku-ingester
 ├── haiku_backfill.py   # Subprocess re-running metadata providers over already-indexed documents
 ├── retry.py            # Retry helpers
+├── alerts.py           # Operator alerts: one record per manifest run, plus service_alert()
+├── watchdog.py         # Server watchdog thread, Progress tracker, WorkerSupervisor, fatal_exit
 ├── common/
 │   └── config.py       # File validation utilities
 ├── fs/                 # Filesystem agent (cli.py + app.py)
@@ -68,7 +70,8 @@ src/soliplex/agents/
 │   ├── post_processors.py  # Built-in post-process callbacks (vacuum, backfill_metadata, notify_webhook)
 │   ├── webhook.py      # JSON POST helper shared by both notify_webhook steps
 │   ├── haiku_loader.py # haiku-rag batch load subprocess
-│   └── haiku_maint.py  # haiku-rag migrate/vacuum/backfill-metadata subprocesses
+│   ├── haiku_maint.py  # haiku-rag migrate/vacuum/backfill-metadata subprocesses
+│   └── haiku_process.py  # run_haiku: one traced subprocess; kill guarantee, abandoned children
 └── server/             # FastAPI REST API
     ├── __init__.py     # App setup, CORS, scheduler, lifespan
     ├── auth.py         # Authentication
@@ -177,6 +180,16 @@ HAIKU_PATH=/etc/haiku                         # Base dir for haiku-rag config fi
 # subprocess output is logged (in parts, inside the run's span)
 # HAIKU_TRACE_WRAPPER=true runs haiku commands via `python -m soliplex.agents.traced_run`,
 # so haiku-ingester's spans join the agent's trace (TRACEPARENT is always exported)
+# HAIKU_ABANDONED_LIMIT (20): subprocesses stuck past SIGKILL before every source is refused
+```
+
+### Watchdog (server)
+
+```bash
+WATCHDOG_PROBE_SECONDS=5              # tick interval
+WATCHDOG_STALL_SECONDS=120            # loop blocked in user space this long: exit 70; 0 = off
+WATCHDOG_RECONCILE_ALERT_SECONDS=300  # reconciler not completing: alert; 0 = off
+WATCHDOG_RUN_ALERT_SECONDS=7200       # run/load still going: alert; also the worker crash-loop window
 ```
 
 Tracing: the server sends traces and logs to Logfire whenever a token is set
@@ -358,6 +371,32 @@ the maintenance dedupe key, so `LANCEDB_DIR` stays required — and note that
 the config sees) disagree for a source containing whitespace. See
 `example-haiku-configs/` for working configs, and the README's "Where the
 database comes from".
+
+### Subprocess Kill Guarantee and the Watchdog
+
+Every haiku subprocess goes through `run_haiku` (`manifest/haiku_process.py`),
+which starts it in its own process group (`start_new_session=True`) and, on
+any exit short of a clean finish -- timeout, cancellation, an exception while
+draining -- `SIGKILL`s the group and reaps the child. A child still alive
+`REAP_TIMEOUT` (30 s) later is stuck in the kernel: it is *abandoned* (a
+`child_abandoned` alert, tracked in `_abandoned`, reaped by a background task
+if it ever exits) instead of calling `fatal_exit`, because exiting can't end
+it either. While one lives, `run_haiku` raises `ChildRefused` for its source,
+and for every source past `HAIKU_ABANDONED_LIMIT`. Tests: fake procs carry a
+`MagicMock` pid, which converts to 1, so a test that drives `run_haiku` down
+an unclean exit must patch `_kill_group` (see the `killed` fixture and
+`_kill_fakes_directly`); the conftest `_guard_killpg` fixture fails any test
+that would `killpg` a pid it never started.
+
+The server lifespan starts `watchdog.start()` after the workers and the
+first reconcile, and stops it first on shutdown. Only a loop blocked in user
+space and file-descriptor exhaustion call `fatal_exit` (exit 70, so
+`restart: on-failure` restarts the container, from a budget of N); everything
+else alerts through `alerts.service_alert` and keeps running. The queue
+workers report each job to `watchdog.progress` and are wrapped by a
+`WorkerSupervisor`, which restarts a worker that ends while the server runs
+(and leaves it down if it ends again within `WATCHDOG_RUN_ALERT_SECONDS`).
+The reconciler beats `watchdog.RECONCILER` after each completed pass.
 
 ### haiku-rag Database Maintenance
 

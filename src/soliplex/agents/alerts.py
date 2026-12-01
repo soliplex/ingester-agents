@@ -22,6 +22,12 @@ Neither record carries a traceback: whatever raised was logged, with its
 traceback, by the module that caught it. The fields are also set as record
 attributes (``alert``, ``manifest_id``, ``manifest_path``, ...), which the
 JSON log format writes out as fields.
+
+The server itself also alerts on this logger, through :func:`service_alert`,
+when it is in trouble rather than a manifest: the watchdog (see
+:mod:`soliplex.agents.watchdog`) and stuck haiku subprocesses (see
+:mod:`soliplex.agents.manifest.haiku_process`). Those records carry an
+``alert`` from :class:`ServiceAlert` and no manifest fields.
 """
 
 import enum
@@ -156,6 +162,35 @@ def manifest_completed(
             "note": note,
         },
     )
+
+
+class ServiceAlert(enum.StrEnum):
+    """Why the server alerted about itself (the record's ``alert`` field)."""
+
+    FATAL_EXIT = "fatal_exit"  # the server is exiting (code 70) to be restarted
+    LOOP_BLOCKED_IN_KERNEL = "loop_blocked_in_kernel"  # e.g. a stalled NFS mount; no exit
+    EXECUTOR_STALLED = "executor_stalled"  # the default thread pool runs nothing
+    FDS_HIGH = "fds_high"  # open file descriptors near the limit
+    HEARTBEAT_STALLED = "heartbeat_stalled"  # a periodic job (the manifest reconciler) stopped completing
+    RUN_TOO_LONG = "run_too_long"  # a manifest run or haiku load is still going
+    WORKER_RESTARTED = "worker_restarted"  # a queue worker died and was restarted
+    WORKER_DOWN = "worker_down"  # a queue worker died again and was left down
+    CHILD_ABANDONED = "child_abandoned"  # a haiku subprocess survived SIGKILL
+    CHILD_REFUSED = "child_refused"  # haiku subprocesses refused while one is stuck
+    RECOVERED = "recovered"  # a condition above cleared; ``recovered`` names it
+
+
+def service_alert(kind: ServiceAlert, message: str, *, level: int = logging.CRITICAL, **fields) -> None:
+    """Emit one record about the server itself (see the module docstring).
+
+    Args:
+        kind: What happened.
+        message: The text, complete without the fields.
+        level: The record's level; CRITICAL unless the caller says otherwise.
+        **fields: Extra record attributes, e.g. ``worker`` or ``child_pid``.
+            Must not collide with a ``LogRecord`` attribute.
+    """
+    logger.log(level, message, extra={"alert": str(kind), **fields})
 
 
 def completion_counts(run_result: dict | None, load_result: dict | None = None) -> dict[str, int]:

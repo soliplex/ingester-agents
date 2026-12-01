@@ -233,6 +233,13 @@ HAIKU_PATH=/etc/haiku                  # base dir for haiku-rag config files
 # HAIKU_OUTPUT_CHUNK_BYTES=65536        # size of one logged part
 # HAIKU_OUTPUT_FLUSH_SECONDS=30         # log pending output at least this often
 # HAIKU_OUTPUT_MAX_BYTES=0              # cap on logged output per stream; 0 = none
+# HAIKU_ABANDONED_LIMIT=20              # stuck subprocesses before every source is refused
+
+# Watchdog (server only; see Watchdog and Stuck Subprocesses below)
+# WATCHDOG_PROBE_SECONDS=5              # how often it checks
+# WATCHDOG_STALL_SECONDS=120            # loop blocked this long: exit 70; 0 = watchdog off
+# WATCHDOG_RECONCILE_ALERT_SECONDS=300  # alert when the reconciler stops completing; 0 = off
+# WATCHDOG_RUN_ALERT_SECONDS=7200       # alert on a run or load still going; 0 = off
 
 # Tracing (see Tracing with Logfire below)
 # LOGFIRE_TOKEN=...                     # or /run/secrets/logfire_token
@@ -377,6 +384,94 @@ Prefer a handler of its own, as above, to the built-in `SMTP_*` settings: the
 built-in handler is on the root logger, and it drops every record that arrives
 within `SMTP_COOLDOWN` of the last one, so an alert can be lost behind a burst
 of errors.
+
+#### Server alerts
+
+The server also alerts on this logger about itself (see [Watchdog and Stuck
+Subprocesses](#watchdog-and-stuck-subprocesses)). These records have no
+manifest fields; `alert` is one of:
+
+| `alert` | Level | Meaning | The server... |
+|---|---|---|---|
+| `fatal_exit` | CRITICAL | the event loop was blocked in user space, or file descriptors ran out; `reason` says which | exits with code 70 |
+| `loop_blocked_in_kernel` | CRITICAL | the event loop is stuck in an uninterruptible kernel wait (`wchan` names it), usually storage | keeps running |
+| `executor_stalled` | CRITICAL | the default thread pool has run nothing for the stall time; outbound HTTP and DNS stall with it | keeps running |
+| `fds_high` | ERROR | 80% of the file descriptor limit is open (`open_fds`, `fd_limit`) | exits at 95% |
+| `heartbeat_stalled` | ERROR | the manifest reconciler has not completed for `WATCHDOG_RECONCILE_ALERT_SECONDS`: nothing new is scheduled | keeps running |
+| `run_too_long` | ERROR | a manifest run or haiku load (`worker`, `job`) has run past `WATCHDOG_RUN_ALERT_SECONDS`; everything behind it waits | keeps running |
+| `worker_restarted` | ERROR | a queue worker task ended unexpectedly (`cause`) | restarted it in-process |
+| `worker_down` | CRITICAL | it ended again within `WATCHDOG_RUN_ALERT_SECONDS` of the restart | left it down: restart the service |
+| `child_abandoned` | CRITICAL | a haiku subprocess (`child_pid`) survived `SIGKILL` | refuses that source until it exits |
+| `child_refused` | ERROR | a haiku subprocess was not started because of an abandoned one | keeps refusing, without re-alerting |
+| `recovered` | INFO / WARNING | the condition named in `recovered` has cleared | |
+
+Each condition alerts once, and again only after it has cleared.
+
+### Watchdog and Stuck Subprocesses
+
+`/health` answers from the event loop, so it shows only that the loop can
+still serve a request. The server runs a watchdog thread that checks what
+`/health` can't, every `WATCHDOG_PROBE_SECONDS`:
+
+- **The event loop.** Blocked for `WATCHDOG_STALL_SECONDS` in user space (a
+  lock, a synchronous call), the server dumps every thread's stack to stderr,
+  alerts, and exits with code 70, so `restart: on-failure` starts a fresh
+  one. Blocked in an uninterruptible kernel wait -- thread state `D`, usually
+  a stalled network filesystem -- it alerts and keeps running instead: the
+  exit could not complete while the thread is stuck, and a new container
+  would block on the same storage.
+- **The default thread pool**, which `asyncio.to_thread`, `aiofiles` and
+  DNS lookups share: an alert if it runs nothing for the stall time.
+- **File descriptors**: an alert at 80% of the soft limit, an exit at 95%.
+- **Progress**: an alert when the manifest reconciler stops completing, and
+  when a manifest run or haiku load (post-process steps included) runs past
+  `WATCHDOG_RUN_ALERT_SECONDS`. Most manifests run from the cron, with
+  nobody waiting on a response, and a stuck run silently absorbs every later
+  run of its manifest while holding up all the others.
+
+A queue worker task that ends while the server runs is restarted in-process.
+`docker kill -s USR1 <container>` dumps every thread's stack to the container
+log without a restart. `WATCHDOG_STALL_SECONDS=0` turns the watchdog off.
+
+Only the loop and descriptor checks exit, and each exit uses one of the
+deployment's restarts: under `restart: "on-failure:5"` a fault that recurs
+five times leaves the container down, which is intended -- it needs a person.
+Route the [server alerts](#server-alerts) somewhere that reaches one.
+`WATCHDOG_STALL_SECONDS` must exceed the longest synchronous call the loop
+legitimately makes; the default leaves a wide margin.
+
+**haiku subprocesses never outlive their run.** Each runs in its own
+process group, and however its run ends -- finished, timed out, or cancelled
+-- the whole group is killed and the child reaped. One still alive 30 s after
+`SIGKILL` is stuck in the kernel, which nothing in-process can end: it is
+abandoned with a `child_abandoned` alert, and its source runs no new haiku
+subprocess (loads, maintenance, back-fills) until it exits. Past
+`HAIKU_ABANDONED_LIMIT` abandoned children, no source does, so a long storage
+outage cannot pile stuck processes up to the container's pids limit.
+
+#### Network filesystems (NFS, EFS)
+
+Everything above works on local disk, object storage and network
+filesystems alike, but a network filesystem changes what goes wrong:
+
+- **Stalls freeze processes in the kernel.** A stalled `hard` NFS mount (the
+  only safe kind: `soft` returns `EIO` mid-write and can corrupt files)
+  leaves every process touching it in state `D` until it recovers.
+  `SIGKILL` can't end most of those waits, a restart can't either, and a
+  container holding such a process can't finish stopping, so
+  `docker compose restart` may hang until the mount comes back. Wait for
+  the storage instead of spending restarts; the alerts above say what is
+  stuck.
+- **A missing mount looks like an empty directory.** Check the mount (a
+  sentinel file, or `mountpoint`) before starting the service.
+- **Keep `STATE_DIR` on local disk.** SQLite's WAL mode doesn't work on a
+  network filesystem, its locking depends on NFS locks behaving, and every
+  commit would be a network round trip on the event loop.
+- **`DOWNLOAD_DIR` on NFS** is read and written by the server itself, on its
+  event loop and thread pool, so a stall there shows up as
+  `loop_blocked_in_kernel` or `executor_stalled`, and loads reading it as
+  `child_abandoned`. Size `WATCHDOG_STALL_SECONDS` above the time the
+  largest source's folder takes to list on that storage.
 
 ### Tracing with Logfire
 
