@@ -169,6 +169,7 @@ class ServiceAlert(enum.StrEnum):
 
     FATAL_EXIT = "fatal_exit"  # the server is exiting (code 70) to be restarted
     LOOP_BLOCKED_IN_KERNEL = "loop_blocked_in_kernel"  # e.g. a stalled NFS mount; no exit
+    LOOP_STALLED = "loop_stalled"  # blocked, thread state unreadable; no exit
     EXECUTOR_STALLED = "executor_stalled"  # the default thread pool runs nothing
     FDS_HIGH = "fds_high"  # open file descriptors near the limit
     HEARTBEAT_STALLED = "heartbeat_stalled"  # a periodic job (the manifest reconciler) stopped completing

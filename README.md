@@ -395,6 +395,7 @@ manifest fields; `alert` is one of:
 |---|---|---|---|
 | `fatal_exit` | CRITICAL | the event loop was blocked in user space, or file descriptors ran out; `reason` says which | exits with code 70 |
 | `loop_blocked_in_kernel` | CRITICAL | the event loop is stuck in an uninterruptible kernel wait (`wchan` names it), usually storage | keeps running |
+| `loop_stalled` | CRITICAL | the event loop is blocked, and the watchdog can't read its thread state to tell a kernel wait from a user-space block | keeps running |
 | `executor_stalled` | CRITICAL | the default thread pool has run nothing for the stall time; outbound HTTP and DNS stall with it | keeps running |
 | `fds_high` | ERROR | 80% of the file descriptor limit is open (`open_fds`, `fd_limit`) | exits at 95% |
 | `heartbeat_stalled` | ERROR | the manifest reconciler has not completed for `WATCHDOG_RECONCILE_ALERT_SECONDS`: nothing new is scheduled | keeps running |
@@ -419,7 +420,10 @@ still serve a request. The server runs a watchdog thread that checks what
   one. Blocked in an uninterruptible kernel wait -- thread state `D`, usually
   a stalled network filesystem -- it alerts and keeps running instead: the
   exit could not complete while the thread is stuck, and a new container
-  would block on the same storage.
+  would block on the same storage. Telling the two apart needs
+  `/proc/self/task/<tid>/stat`. If the watchdog can't read it at startup on
+  Linux (a restrictive security policy, say), it logs a warning, and a
+  blocked loop then alerts `loop_stalled` but never exits.
 - **The default thread pool**, which `asyncio.to_thread`, `aiofiles` and
   DNS lookups share: an alert if it runs nothing for the stall time.
 - **File descriptors**: an alert at 80% of the soft limit, an exit at 95%.
@@ -430,8 +434,18 @@ still serve a request. The server runs a watchdog thread that checks what
   run of its manifest while holding up all the others.
 
 A queue worker task that ends while the server runs is restarted in-process.
-`docker kill -s USR1 <container>` dumps every thread's stack to the container
-log without a restart. `WATCHDOG_STALL_SECONDS=0` turns the watchdog off.
+`SIGUSR1` dumps every thread's stack to the container log without a restart.
+Send it as the server's own uid, `docker exec -u <uid> <container> kill -USR1
+<pid>`. With `cap_drop: [ALL]`, even root in the container has no
+`CAP_KILL`, so it can't signal another uid's process. `docker kill -s USR1
+<container>` signals pid 1, which reaches the server only if pid 1 is the
+server itself, or an init (such as tini) that forwards signals to it.
+`WATCHDOG_STALL_SECONDS=0` turns the watchdog off.
+
+The watchdog needs no capabilities. It reads only its own `/proc` entries
+and those of its children, and signals only its children, which run as the
+same uid. Under SELinux the children stay in the server's type. Don't
+start them through `su` or a setuid binary, or the kills fail.
 
 Only the loop and descriptor checks exit, and each exit uses one of the
 deployment's restarts: under `restart: "on-failure:5"` a fault that recurs

@@ -169,6 +169,25 @@ class TestLoopProbe:
         rig.tick(130)
         assert rig.rec.kinds()[-1] is Kind.LOOP_BLOCKED_IN_KERNEL
 
+    def test_unreadable_state_alerts_once_and_never_exits(self, rig):
+        rig.dog._exit_on_stall = False
+        rig.state = None
+        rig.tick()
+        rig.tick(119)
+        assert rig.rec.alerts == []
+        rig.tick(1)
+        rig.tick(300)
+        assert rig.rec.exits == []
+        ((kind, message, fields),) = rig.rec.alerts
+        assert kind is Kind.LOOP_STALLED
+        assert message.startswith("Event loop blocked for 120s; its thread state can't be read")
+        assert fields == {"blocked_seconds": 120}
+        rig.loop.run_callbacks()
+        rig.loop.run_executor()
+        rig.tick(5)
+        assert rig.rec.kinds() == [Kind.LOOP_STALLED, Kind.RECOVERED]
+        assert rig.rec.alerts[-1][2]["recovered"] == "loop_stalled"
+
     def test_a_closed_loop_stops_the_watchdog(self, rig):
         rig.loop.closed = True
         rig.tick()
@@ -380,6 +399,39 @@ class TestLifecycle:
             dog._run()
         assert len(calls) == 2
         assert "Watchdog tick failed" in caplog.text
+
+    @pytest.mark.parametrize(
+        "has_procfs, state, exits",
+        [
+            (True, "R", True),  # Linux, /proc readable
+            (True, None, False),  # Linux, /proc unreadable: alert only
+            (False, None, True),  # no /proc expected: no kernel waits to confuse
+        ],
+    )
+    def test_self_check_at_start(self, monkeypatch, caplog, has_procfs, state, exits):
+        monkeypatch.setattr(watchdog, "_register_dump_signal", lambda: True)
+        monkeypatch.setattr(watchdog, "_unregister_dump_signal", lambda: None)
+        seen = []
+        dog = watchdog.Watchdog(
+            FakeLoop(),
+            probe_seconds=1,
+            stall_seconds=60,
+            run_alert_seconds=0,
+            state_of=lambda tid: seen.append(tid) or state,
+            has_procfs=has_procfs,
+        )
+        with caplog.at_level(logging.WARNING, logger="soliplex.agents.watchdog"):
+            dog.start()
+        dog.stop()
+        assert dog._exit_on_stall is exits
+        assert ("cannot read /proc" in caplog.text) is not exits
+        assert seen == ([threading.get_native_id()] if has_procfs else [])
+
+    def test_procfs_defaults_to_linux(self, monkeypatch):
+        monkeypatch.setattr(watchdog.sys, "platform", "linux")
+        assert watchdog.Watchdog(FakeLoop(), probe_seconds=1, stall_seconds=60, run_alert_seconds=0)._has_procfs
+        monkeypatch.setattr(watchdog.sys, "platform", "win32")
+        assert not watchdog.Watchdog(FakeLoop(), probe_seconds=1, stall_seconds=60, run_alert_seconds=0)._has_procfs
 
     def test_stop_without_start(self, monkeypatch):
         monkeypatch.setattr(watchdog, "_unregister_dump_signal", lambda: None)

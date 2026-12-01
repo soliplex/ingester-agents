@@ -24,6 +24,10 @@ checks each of these every ``WATCHDOG_PROBE_SECONDS``:
     full stall period, so a loop slowly working through a sluggish mount --
     in and out of ``D`` -- is never mistaken for a hang.
 
+  On Linux, if the watchdog cannot read its own thread's state when it starts
+  (a restrictive security policy, say), it cannot tell the two apart, so a
+  blocked loop only alerts (``loop_stalled``) and never exits.
+
 * **The default thread pool.** A no-op submitted with ``run_in_executor``
   that doesn't run within the stall time: an alert. ``asyncio.to_thread``,
   ``aiofiles`` and DNS lookups (``loop.getaddrinfo``) all share that pool,
@@ -44,8 +48,10 @@ times, so nothing else spends one.
 :class:`WorkerSupervisor` restarts a queue worker task that ends while the
 server runs, in-process.
 
-``SIGUSR1`` dumps every thread's stack to stderr (``docker kill -s USR1``),
-without a restart.
+``SIGUSR1`` dumps every thread's stack to stderr, without a restart. Send it
+as the server's own uid (``docker exec -u <uid> ... kill -USR1 <pid>``):
+with ``CAP_KILL`` dropped, not even root in the container can signal another
+uid's process.
 """
 
 import asyncio
@@ -53,6 +59,7 @@ import faulthandler
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -385,6 +392,7 @@ class Watchdog:
         fds: Callable[[], tuple[int, int] | None] = fd_usage,
         alert: Callable[..., None] | None = None,
         exit: Callable[..., None] | None = None,
+        has_procfs: bool | None = None,
     ) -> None:
         self._loop = loop
         self._probe_seconds = probe_seconds
@@ -397,14 +405,17 @@ class Watchdog:
         self._fds = fds
         self._alert = self._emit if alert is None else alert
         self._exit = fatal_exit if exit is None else exit
+        self._has_procfs = sys.platform.startswith("linux") if has_procfs is None else has_procfs
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._tid: int | None = None
-        # Loop probe.
+        # Loop probe. A user-space stall exits only while the thread state can
+        # be read where it should be: see start().
+        self._exit_on_stall = True
         self._loop_probe: threading.Event | None = None
         self._loop_probe_at = 0.0
         self._last_kernel: float | None = None
-        self._kernel_alerted = False
+        self._loop_alerted: alerts.ServiceAlert | None = None
         # Executor probe.
         self._exec_probe: _ExecutorProbe | None = None
         self._exec_alerted = False
@@ -418,6 +429,7 @@ class Watchdog:
     def start(self) -> None:
         """Start the thread. Call on the loop's own thread: it is the one watched."""
         self._tid = threading.get_native_id()
+        self._self_check()
         _register_dump_signal()
         self._thread = threading.Thread(target=self._run, name="watchdog", daemon=True)
         self._thread.start()
@@ -426,6 +438,24 @@ class Watchdog:
             self._probe_seconds,
             self._stall,
             self._run_alert or "never",
+        )
+
+    def _self_check(self) -> None:
+        """Keep loop stalls to alerts where the thread state can't be read.
+
+        Telling a kernel wait from a user-space block needs ``/proc``. Where
+        it should exist but can't be read (a restrictive security policy, an
+        unusual mount), a loop stuck on a hung mount would look like a
+        user-space block, and exiting would only spend restarts on a mount
+        that hangs the next process too.
+        """
+        if not self._has_procfs or self._state_of(self._tid) is not None:
+            return
+        self._exit_on_stall = False
+        logger.warning(
+            "Watchdog cannot read /proc/self/task/%s/stat, so it cannot tell a kernel wait from a "
+            "user-space block: event loop stalls will alert (loop_stalled) but never exit",
+            self._tid,
         )
 
     def stop(self) -> None:
@@ -463,14 +493,14 @@ class Watchdog:
         if probe is not None and not probe.is_set():
             self._judge_loop(now)
             return
-        if self._kernel_alerted:
+        if self._loop_alerted is not None:
             self._alert(
                 alerts.ServiceAlert.RECOVERED,
                 f"Event loop responsive again after about {now - self._loop_probe_at:.0f}s",
                 level=logging.WARNING,
-                recovered=str(alerts.ServiceAlert.LOOP_BLOCKED_IN_KERNEL),
+                recovered=str(self._loop_alerted),
             )
-        self._kernel_alerted = False
+        self._loop_alerted = None
         self._last_kernel = None
         probe = threading.Event()
         self._loop_probe = probe
@@ -482,8 +512,8 @@ class Watchdog:
         state = self._state_of(self._tid) if self._tid is not None else None
         if state == "D":
             self._last_kernel = now
-            if blocked >= self._stall and not self._kernel_alerted:
-                self._kernel_alerted = True
+            if blocked >= self._stall and self._loop_alerted is None:
+                self._loop_alerted = alerts.ServiceAlert.LOOP_BLOCKED_IN_KERNEL
                 wchan = self._wchan_of(self._tid)
                 self._alert(
                     alerts.ServiceAlert.LOOP_BLOCKED_IN_KERNEL,
@@ -494,8 +524,18 @@ class Watchdog:
                 )
             return
         since = self._loop_probe_at if self._last_kernel is None else max(self._loop_probe_at, self._last_kernel)
-        if now - since >= self._stall:
+        if now - since < self._stall:
+            return
+        if self._exit_on_stall:
             self._exit(f"event loop blocked for {blocked:.0f}s (thread state {state or 'unknown'})")
+        elif self._loop_alerted is None:
+            self._loop_alerted = alerts.ServiceAlert.LOOP_STALLED
+            self._alert(
+                alerts.ServiceAlert.LOOP_STALLED,
+                f"Event loop blocked for {blocked:.0f}s; its thread state can't be read, so it may be a "
+                "kernel wait (e.g. hung storage) -- not exiting. Send SIGUSR1 for a stack dump",
+                blocked_seconds=round(blocked),
+            )
 
     def _submit(self, probe: _ExecutorProbe) -> None:
         """Runs on the loop thread."""
