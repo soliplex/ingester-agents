@@ -1,5 +1,6 @@
 """Shared pytest fixtures for unit tests."""
 
+import os
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -13,6 +14,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from soliplex.agents import local_state
 from soliplex.agents import store as agent_store
 from soliplex.agents import telemetry
+from soliplex.agents import watchdog
 
 
 @pytest.fixture
@@ -51,6 +53,35 @@ def _close_state_connections():
     local_state.close_state_connections()
     yield
     local_state.close_state_connections()
+
+
+@pytest.fixture(autouse=True)
+def _guard_killpg(monkeypatch):
+    """Refuse to signal a process group a test never started.
+
+    ``run_haiku`` kills its child's whole group on any unclean exit. A fake
+    process's ``MagicMock`` pid converts to 1, and ``killpg(1)`` in a
+    container is the init process's group -- everything, the test run
+    included. Real children (real int pids above 1) pass through.
+    """
+    real = getattr(os, "killpg", None)
+    if real is None:  # pragma: no cover - POSIX only
+        return
+
+    def guarded(pid, sig):  # pragma: no cover - POSIX only
+        if type(pid) is not int or pid <= 1:
+            raise AssertionError(f"test tried to killpg({pid!r}); give the fake process a pid or patch _kill_group")
+        real(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _reset_watchdog_progress():
+    """The queue workers report jobs to a process-wide tracker; start each test clean."""
+    watchdog.progress.reset()
+    yield
+    watchdog.progress.reset()
 
 
 @pytest.fixture

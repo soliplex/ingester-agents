@@ -191,6 +191,24 @@ class Settings(BaseSettings):
     # join the agent's trace. Only needed while haiku-rag doesn't read
     # TRACEPARENT itself; harmless alongside it.
     haiku_trace_wrapper: bool = False
+    # A haiku subprocess that outlives its SIGKILL (stuck in an uninterruptible
+    # kernel wait, e.g. on a stalled NFS mount) is abandoned rather than
+    # waited on. While one is alive its source runs no new subprocess, and
+    # past this many no source does: each would only get stuck the same way.
+    haiku_abandoned_limit: int = Field(default=20, gt=0)
+
+    # Watchdog (server only; see soliplex.agents.watchdog). Probes the event
+    # loop every WATCHDOG_PROBE_SECONDS and exits (code 70) when it has been
+    # blocked in user space for WATCHDOG_STALL_SECONDS; 0 turns the watchdog
+    # off. The two *_ALERT_SECONDS checks only alert; 0 turns each off.
+    watchdog_probe_seconds: float = Field(default=5.0, gt=0)
+    watchdog_stall_seconds: float = Field(default=120.0, ge=0)
+    # No completed manifest-directory reconcile for this long (the tick is
+    # every minute by default).
+    watchdog_reconcile_alert_seconds: float = Field(default=300.0, ge=0)
+    # A manifest run or haiku load still running after this long. Also the
+    # window in which a queue worker dying twice is left down, not restarted.
+    watchdog_run_alert_seconds: float = Field(default=7200.0, ge=0)
 
     # haiku-rag maintenance settings (`manifest migrate` / `manifest vacuum`)
     # Placeholders: {verb} {haiku_cfg} {db} {source} {lancedb_dir} {haiku_path}

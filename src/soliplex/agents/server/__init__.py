@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from soliplex.agents import alerts
 from soliplex.agents import telemetry
+from soliplex.agents import watchdog
 from soliplex.agents.config import configure_logging
 from soliplex.agents.config import settings
 from soliplex.agents.manifest.schedule_registry import ScheduleRegistry
@@ -209,6 +210,12 @@ def configure_logfire(app: FastAPI) -> None:
         logger.exception("Failed to instrument FastAPI for Logfire; continuing without request spans")
 
 
+async def _reconcile_and_beat() -> None:
+    """One reconcile pass; a completed pass is the watchdog's heartbeat."""
+    await reconcile_manifest_schedules()
+    watchdog.progress.beat(watchdog.RECONCILER)
+
+
 async def lifespan(app: FastAPI):
     """Manage app lifecycle."""
 
@@ -231,12 +238,21 @@ async def lifespan(app: FastAPI):
     manifest_queue.start_worker()
 
     if settings.scheduler_enabled:
+        # The reconciler is how scheduled manifests run at all; the watchdog
+        # alerts if it stops completing.
+        watchdog.progress.expect(watchdog.RECONCILER, settings.watchdog_reconcile_alert_seconds)
         # Run one reconcile immediately so schedules register and
         # unscheduled manifests run at startup; the reconciler cron picks
         # up changes on every subsequent tick.
-        await reconcile_manifest_schedules()
+        await _reconcile_and_beat()
+
+    # Started last, on the running loop: it watches this thread.
+    dog = watchdog.start()
 
     yield
+    if dog is not None:
+        dog.stop()
+    watchdog.progress.forget(watchdog.RECONCILER)
     # Stop the manifest worker first: it feeds the haiku queue, so draining
     # it in the other order could enqueue a load onto a stopped worker.
     await manifest_queue.stop_worker()
@@ -293,7 +309,7 @@ if settings.scheduler_enabled:
 
     @_crons.cron(settings.scheduler_reconcile_cron, name="manifest_reconciler")
     async def _manifest_reconciler_job():
-        await reconcile_manifest_schedules()
+        await _reconcile_and_beat()
 
 
 # Include the parent router in the app

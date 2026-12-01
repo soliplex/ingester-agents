@@ -58,6 +58,23 @@ def _parts(caplog):
     ]
 
 
+@pytest.fixture(autouse=True)
+def _clean_abandoned(monkeypatch):
+    """Each test starts with no abandoned children and nothing refused."""
+    monkeypatch.setattr(haiku_process, "_abandoned", {})
+    monkeypatch.setattr(haiku_process, "_reapers", set())
+    monkeypatch.setattr(haiku_process, "_refused_sources", set())
+    monkeypatch.setattr(haiku_process, "_limit_refused", False)
+
+
+@pytest.fixture
+def killed(monkeypatch):
+    """Record process-group kills instead of sending them (fake procs have no real pid)."""
+    kill = MagicMock()
+    monkeypatch.setattr(haiku_process, "_kill_group", kill)
+    return kill
+
+
 async def _run(proc, **kwargs):
     args = {"operation": "load", "source": "src", "env": {}, "cwd": None, "timeout": 30} | kwargs
     with patch(_EXEC, new_callable=AsyncMock, return_value=proc) as mock_exec:
@@ -282,13 +299,14 @@ class TestRunHaiku:
         assert span.attributes["haiku.signal"] == signame
 
     @pytest.mark.asyncio
-    async def test_timeout_logs_and_keeps_partial_output(self, spans, caplog):
+    async def test_timeout_logs_and_keeps_partial_output(self, spans, caplog, killed):
         proc = _fake_proc(stdout=[b"halfway\n"], stderr=[b"slow step\n"], hang=True)
         with caplog.at_level(logging.INFO, logger=_LOGGER):
-            run, _ = await _run(proc, timeout=0.05)
+            run, mock_exec = await _run(proc, timeout=0.05)
 
-        proc.kill.assert_called_once()
+        killed.assert_called_once_with(proc)
         proc.wait.assert_awaited_once()
+        assert mock_exec.call_args.kwargs["start_new_session"] is True
         assert run == haiku_process.HaikuRun(returncode=None, timed_out=True, stdout="halfway", stderr="slow step")
         # Read before the cancellation, so logged rather than lost.
         assert ("haiku load src stdout output part 1:", "halfway") in _parts(caplog)
@@ -429,3 +447,274 @@ async def test_none_attributes_are_left_off_the_span(spans):
     (span,) = spans.all()
     assert "haiku.queue_wait_s" not in span.attributes
     assert span.attributes["haiku.db"] == "/db"
+
+
+class _RaisingStream:
+    async def read(self, n=-1):
+        raise OSError("pipe broke")
+
+
+class TestKillGuarantee:
+    """However run_haiku ends short of a clean finish, the group is killed and reaped."""
+
+    @pytest.mark.asyncio
+    async def test_a_clean_finish_kills_nothing(self, spans, killed):
+        await _run(_fake_proc())
+        killed.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_caller_kills_the_child(self, spans, killed):
+        proc = _fake_proc(hang=True)
+        task = asyncio.create_task(_run(proc))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        killed.assert_called_once_with(proc)
+        proc.wait.assert_awaited_once()
+        (span,) = spans.all()
+        assert span.status.status_code is StatusCode.ERROR
+
+    @pytest.mark.asyncio
+    async def test_an_exception_while_draining_kills_the_child(self, spans, killed):
+        proc = _fake_proc()
+        proc.stdout = _RaisingStream()
+        with pytest.raises(OSError, match="pipe broke"):
+            await _run(proc)
+        killed.assert_called_once_with(proc)
+
+
+class TestKillGroup:
+    def test_kills_the_group_where_there_are_groups(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(haiku_process.os, "killpg", lambda pid, sig: calls.append((pid, sig)), raising=False)
+        proc = MagicMock(pid=4321)
+        haiku_process._kill_group(proc)
+        assert calls == [(4321, getattr(signal, "SIGKILL", 9))]
+        proc.kill.assert_not_called()
+
+    def test_kills_the_child_where_there_are_none(self, monkeypatch):
+        monkeypatch.delattr(haiku_process.os, "killpg", raising=False)
+        proc = MagicMock(pid=4321)
+        haiku_process._kill_group(proc)
+        proc.kill.assert_called_once_with()
+
+    @pytest.mark.parametrize("has_killpg", [True, False])
+    def test_already_gone_is_fine(self, monkeypatch, has_killpg):
+        def gone(*args):
+            raise ProcessLookupError
+
+        if has_killpg:
+            monkeypatch.setattr(haiku_process.os, "killpg", gone, raising=False)
+        else:
+            monkeypatch.delattr(haiku_process.os, "killpg", raising=False)
+        proc = MagicMock(pid=4321)
+        proc.kill.side_effect = gone
+        haiku_process._kill_group(proc)
+
+
+def _stuck_proc(pid=777):
+    """A hung child whose wait() only returns once ``proc.exited`` is set."""
+    proc = _fake_proc(hang=True)
+    proc.pid = pid
+    proc.returncode = None
+    proc.exited = asyncio.Event()
+
+    async def wait():
+        await proc.exited.wait()
+        proc.returncode = -9
+        return -9
+
+    proc.wait = AsyncMock(side_effect=wait)
+    return proc
+
+
+def _service_alerts(caplog):
+    return [r for r in caplog.records if r.name == "soliplex.agents.alerts"]
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+class TestAbandonedChildren:
+    @pytest.fixture(autouse=True)
+    def _fast_reap(self, monkeypatch, killed):
+        monkeypatch.setattr(haiku_process, "REAP_TIMEOUT", 0.01)
+        monkeypatch.setattr(haiku_process.watchdog, "process_wchan", lambda pid: "nfs_wait")
+
+    @pytest.mark.asyncio
+    async def test_a_child_that_survives_sigkill_is_abandoned_and_alerted(self, spans, caplog):
+        proc = _stuck_proc()
+        with caplog.at_level(logging.INFO):
+            run, _ = await _run(proc, timeout=0.01)
+        assert run.timed_out is True
+        assert run.returncode is None
+        assert haiku_process.abandoned_children() == [haiku_process.AbandonedChild(777, "load", "src")]
+        (record,) = _service_alerts(caplog)
+        assert record.levelno == logging.CRITICAL
+        assert record.alert == "child_abandoned"
+        assert record.child_pid == 777
+        assert record.wchan == "nfs_wait"
+        assert "still alive 0s after SIGKILL (wchan=nfs_wait)" in record.getMessage()
+        proc.exited.set()
+        await _settle()
+
+    @pytest.mark.asyncio
+    async def test_its_source_is_refused_until_it_exits(self, spans, caplog):
+        proc = _stuck_proc()
+        await _run(proc, timeout=0.01)
+        with caplog.at_level(logging.INFO, logger="soliplex.agents.alerts"):
+            for _ in range(3):
+                with pytest.raises(haiku_process.ChildRefused, match="pid 777, an earlier haiku load for it, is stuck"):
+                    await _run(_fake_proc(), operation="vacuum")
+            # Another source still runs.
+            run, _ = await _run(_fake_proc(), source="other")
+            assert run.returncode == 0
+            refusals = [r for r in _service_alerts(caplog) if r.alert == "child_refused"]
+            assert len(refusals) == 1  # once, however often the cron retries
+            assert refusals[0].levelno == logging.ERROR
+
+            proc.exited.set()
+            await _settle()
+            assert haiku_process.abandoned_children() == []
+            assert _service_alerts(caplog)[-1].alert == "recovered"
+            run, _ = await _run(_fake_proc())
+        assert run.returncode == 0
+        refused = [s for s in spans.all() if s.events and s.events[0].name == "exception"]
+        assert refused[0].events[0].attributes["exception.type"].endswith("ChildRefused")
+
+    @pytest.mark.asyncio
+    async def test_past_the_limit_every_source_is_refused(self, spans, caplog, monkeypatch):
+        monkeypatch.setattr(settings, "haiku_abandoned_limit", 2)
+        first, second = _stuck_proc(pid=1), _stuck_proc(pid=2)
+        await _run(first, timeout=0.01, source="a")
+        await _run(second, timeout=0.01, source="b")
+        with caplog.at_level(logging.INFO, logger="soliplex.agents.alerts"):
+            for source in ("c", "d"):
+                with pytest.raises(haiku_process.ChildRefused, match=r"2 haiku subprocesses are stuck"):
+                    await _run(_fake_proc(), source=source)
+            assert [r.alert for r in _service_alerts(caplog)].count("child_refused") == 1
+            first.exited.set()
+            await _settle()
+        assert haiku_process._limit_refused is False
+        run, _ = await _run(_fake_proc(), source="c")
+        assert run.returncode == 0
+        second.exited.set()
+        await _settle()
+
+    @pytest.mark.asyncio
+    async def test_a_source_stays_refused_while_another_of_its_children_is_stuck(self, spans):
+        first, second = _stuck_proc(pid=1), _stuck_proc(pid=2)
+        await _run(first, timeout=0.01)
+        # A second stuck child of the same source.
+        haiku_process._abandon(second, "vacuum", "src")
+        with pytest.raises(haiku_process.ChildRefused):
+            await _run(_fake_proc())
+        first.exited.set()
+        await _settle()
+        assert "src" in haiku_process._refused_sources
+        with pytest.raises(haiku_process.ChildRefused, match="pid 2"):
+            await _run(_fake_proc())
+        second.exited.set()
+        await _settle()
+        assert haiku_process._refused_sources == set()
+
+    @pytest.mark.asyncio
+    async def test_the_limit_stays_refused_while_still_at_it(self, spans, monkeypatch):
+        monkeypatch.setattr(settings, "haiku_abandoned_limit", 1)
+        procs = [_stuck_proc(pid=pid) for pid in (1, 2)]
+        await _run(procs[0], timeout=0.01, source="a")
+        haiku_process._abandon(procs[1], "load", "b")
+        with pytest.raises(haiku_process.ChildRefused):
+            await _run(_fake_proc(), source="c")
+        procs[0].exited.set()
+        await _settle()
+        assert haiku_process._limit_refused is True
+        procs[1].exited.set()
+        await _settle()
+        assert haiku_process._limit_refused is False
+
+    @pytest.mark.asyncio
+    async def test_cancelled_again_while_reaping_still_abandons(self, spans, monkeypatch):
+        monkeypatch.setattr(haiku_process, "REAP_TIMEOUT", 30)
+        proc = _stuck_proc()
+        task = asyncio.create_task(haiku_process._reap(proc, "load", "src"))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [c.pid for c in haiku_process.abandoned_children()] == [777]
+        proc.exited.set()
+        await _settle()
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_reaper_leaves_the_child_tracked(self, spans):
+        proc = _stuck_proc()
+        haiku_process._abandon(proc, "load", "src")
+        (reaper,) = haiku_process._reapers
+        reaper.cancel()
+        await _settle()
+        assert haiku_process._reapers == set()
+        assert [c.pid for c in haiku_process.abandoned_children()] == [777]
+
+    @pytest.mark.asyncio
+    async def test_releasing_an_unknown_pid_is_a_no_op(self):
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        haiku_process._release(task, 12345)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+class TestRealProcessGroups:
+    @pytest.mark.asyncio
+    async def test_a_timeout_kills_grandchildren_too(self, spans):
+        import os
+
+        # The child starts a grandchild sharing its pipes, reports its pid, and waits.
+        script = (
+            "import subprocess, sys, time;"
+            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+            "print(g.pid, flush=True); time.sleep(60)"
+        )
+        run = await haiku_process.run_haiku(
+            [sys.executable, "-c", script], operation="load", source="src", env=None, cwd=None, timeout=2
+        )
+        assert run.timed_out is True
+        grandchild = int(run.stdout.split()[0])
+        for _ in range(50):
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.1)
+        else:  # pragma: no cover - only reached on failure
+            pytest.fail(f"grandchild {grandchild} survived")
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_caller_kills_a_real_child(self, spans, monkeypatch):
+        started = {}
+        real_exec = asyncio.create_subprocess_exec
+
+        async def spy(*args, **kwargs):
+            proc = await real_exec(*args, **kwargs)
+            started["proc"] = proc
+            return proc
+
+        monkeypatch.setattr(haiku_process.asyncio, "create_subprocess_exec", spy)
+        task = asyncio.create_task(
+            haiku_process.run_haiku(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                operation="load",
+                source="src",
+                env=None,
+                cwd=None,
+                timeout=60,
+            )
+        )
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert started["proc"].returncode == -signal.SIGKILL

@@ -10,6 +10,7 @@ import pytest_asyncio
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
+from soliplex.agents import watchdog
 from soliplex.agents.config import FSComponent
 from soliplex.agents.manifest import runner
 from soliplex.agents.server import haiku_queue
@@ -410,3 +411,169 @@ class TestHaikuQueue:
         (record,) = [r for r in caplog.records if r.levelno == logging.ERROR and r.name == haiku_queue.__name__]
         assert record.getMessage() == "Post-process failed for 'src': post-process x failed"
         assert record.exc_info is None
+
+
+def _service_alerts(caplog):
+    return [r for r in caplog.records if r.name == "soliplex.agents.alerts" and hasattr(r, "worker")]
+
+
+def _haiku_manifest():
+    from soliplex.agents.config import Manifest
+
+    return Manifest(id="m", name="M", source="src", components=[{"type": "fs", "name": "c", "path": "/data"}])
+
+
+class TestWatchdogHooks:
+    """The workers report their jobs, and are restarted if they die."""
+
+    @pytest.mark.asyncio
+    async def test_a_run_is_reported_while_it_runs(self, tmp_path):
+        path = _write_manifest(tmp_path, "a.yml", "aaa")
+        running = asyncio.Event()
+        release = asyncio.Event()
+        seen = {}
+
+        async def fake_run(manifest):
+            running.set()
+            await release.wait()
+            return {"results": [], "summary": {}}
+
+        manifest_queue.start_worker()
+        with (
+            patch("soliplex.agents.server.manifest_queue.settings") as ms,
+            patch("soliplex.agents.manifest.runner.run_manifest", side_effect=fake_run),
+        ):
+            ms.haiku_load_enabled = False
+            await manifest_queue.enqueue_manifest("aaa", path)
+            await asyncio.wait_for(running.wait(), timeout=5)
+            await manifest_queue.enqueue_manifest("bbb", path)
+            seen["job"] = watchdog.progress.snapshot()[2][manifest_queue.WORKER_NAME]
+            seen["detail"] = seen["job"].detail()
+            release.set()
+            await _drain()
+        assert seen["job"].label == "Manifest 'aaa' run"
+        assert seen["detail"] == "queued behind it: bbb"
+        assert manifest_queue.WORKER_NAME not in watchdog.progress.snapshot()[2]
+
+    def test_queued_behind_with_nothing_waiting(self):
+        assert manifest_queue._queued_behind("aaa") == "nothing queued behind it"
+
+    @pytest.mark.asyncio
+    async def test_a_worker_killed_by_a_leaked_cancellation_is_restarted(self, tmp_path, caplog):
+        path = _write_manifest(tmp_path, "a.yml", "aaa")
+        calls = []
+
+        async def fake_run(manifest):
+            calls.append(manifest.id)
+            if len(calls) == 1:
+                raise asyncio.CancelledError  # e.g. leaked from a library's own timeout
+            return {"results": [], "summary": {}}
+
+        manifest_queue.start_worker()
+        first = manifest_queue._worker_task
+        with (
+            patch("soliplex.agents.server.manifest_queue.settings") as ms,
+            patch("soliplex.agents.manifest.runner.run_manifest", side_effect=fake_run),
+            caplog.at_level(logging.ERROR),
+        ):
+            ms.haiku_load_enabled = False
+            await manifest_queue.enqueue_manifest("aaa", path)
+            await _drain()
+            await asyncio.sleep(0)
+            assert manifest_queue._worker_task is not first
+            assert manifest_queue.pending_manifests() == frozenset()
+            # The replacement drains the queue, and the manifest can run again.
+            await manifest_queue.enqueue_manifest("aaa", path)
+            await _drain()
+        assert calls == ["aaa", "aaa"]
+        (record,) = _service_alerts(caplog)
+        assert record.alert == "worker_restarted"
+        assert record.worker == manifest_queue.WORKER_NAME
+
+    @pytest.mark.asyncio
+    async def test_restart_releases_an_item_the_dead_worker_never_finished(self):
+        manifest_queue.start_worker()
+        # Retire the real worker unseen, then stage "died holding an item".
+        manifest_queue._supervisor.stop()
+        manifest_queue._worker_task.cancel()
+        await asyncio.sleep(0)
+        await manifest_queue._queue.put(("aaa", "/x.yml", 0.0))
+        manifest_queue._pending.add("aaa")
+        await manifest_queue._queue.get()
+        manifest_queue._running = "aaa"
+        manifest_queue._restart()
+        assert manifest_queue.pending_manifests() == frozenset()
+        assert manifest_queue._running is None
+        await _drain()  # the item was accounted for, so join() returns
+
+
+class TestHaikuWatchdogHooks:
+    @pytest_asyncio.fixture(autouse=True)
+    async def _stopped_haiku_worker(self):
+        yield
+        await haiku_queue.stop_worker()
+
+    @pytest.mark.asyncio
+    async def test_a_load_is_reported_while_it_runs(self):
+        running = asyncio.Event()
+        release = asyncio.Event()
+        seen = {}
+
+        async def fake_load(manifest, *, queue_wait_s=None, run_result=None):
+            running.set()
+            await release.wait()
+            return {}
+
+        haiku_queue.start_worker()
+        with patch("soliplex.agents.manifest.haiku_loader.run_load", side_effect=fake_load):
+            await haiku_queue.enqueue_load(_haiku_manifest())
+            await asyncio.wait_for(running.wait(), timeout=5)
+            await haiku_queue.enqueue_load(_haiku_manifest())
+            seen["job"] = watchdog.progress.snapshot()[2][haiku_queue.WORKER_NAME]
+            seen["detail"] = seen["job"].detail()
+            release.set()
+            await asyncio.wait_for(haiku_queue._queue.join(), timeout=5)
+        assert seen["job"].label == "haiku load (and post-process) for source 'src'"
+        assert seen["detail"] == "1 load(s) queued behind it"
+        assert haiku_queue.WORKER_NAME not in watchdog.progress.snapshot()[2]
+
+    def test_queued_behind_without_a_queue(self):
+        assert haiku_queue._queued_behind() == "0 load(s) queued behind it"
+
+    @pytest.mark.asyncio
+    async def test_a_worker_killed_by_a_leaked_cancellation_is_restarted(self, caplog):
+        calls = []
+
+        async def fake_load(manifest, *, queue_wait_s=None, run_result=None):
+            calls.append(manifest.source)
+            if len(calls) == 1:
+                raise asyncio.CancelledError
+            return {}
+
+        haiku_queue.start_worker()
+        first = haiku_queue._worker_task
+        with (
+            patch("soliplex.agents.manifest.haiku_loader.run_load", side_effect=fake_load),
+            caplog.at_level(logging.ERROR),
+        ):
+            await haiku_queue.enqueue_load(_haiku_manifest())
+            await asyncio.wait_for(haiku_queue._queue.join(), timeout=5)
+            await asyncio.sleep(0)
+            assert haiku_queue._worker_task is not first
+            await haiku_queue.enqueue_load(_haiku_manifest())
+            await asyncio.wait_for(haiku_queue._queue.join(), timeout=5)
+        assert calls == ["src", "src"]
+        assert [r.alert for r in _service_alerts(caplog)] == ["worker_restarted"]
+
+    @pytest.mark.asyncio
+    async def test_restart_releases_an_item_the_dead_worker_never_finished(self):
+        haiku_queue.start_worker()
+        haiku_queue._supervisor.stop()
+        haiku_queue._worker_task.cancel()
+        await asyncio.sleep(0)
+        await haiku_queue._queue.put(("item",))
+        await haiku_queue._queue.get()
+        haiku_queue._running = True
+        haiku_queue._restart()
+        assert haiku_queue._running is False
+        await asyncio.wait_for(haiku_queue._queue.join(), timeout=5)

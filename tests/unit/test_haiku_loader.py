@@ -137,6 +137,12 @@ class _FakeStream:
         return self._chunks.pop(0) if self._chunks else b""
 
 
+@pytest.fixture(autouse=True)
+def _kill_fakes_directly(monkeypatch):
+    """Fake procs have no real pid: kill them with proc.kill(), as off POSIX, not killpg."""
+    monkeypatch.setattr("soliplex.agents.manifest.haiku_process._kill_group", lambda proc: proc.kill())
+
+
 def _fake_proc(returncode=0, stdout_lines=(b"ok\n",), stderr_lines=()):
     proc = MagicMock()
     proc.stdout = _FakeStream(stdout_lines)
